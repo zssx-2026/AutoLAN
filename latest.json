@@ -1,0 +1,6 @@
+{
+  "version": "1.0.0",
+  "url": "https://github.com/zssx-2026/AutoLAN/releases/latest",
+  "notes": "首个版本：多网络/VPN 智能探测与自动切换、按进程与子进程绑定、Infinity 账号登录/注册/两步验证、TUN 适配器与网络驱动组件、实时日志。",
+  "publishedAt": "2026-12-26"
+}

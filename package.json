@@ -1,0 +1,67 @@
+{
+  "name": "infinity-autolan",
+  "productName": "AutoLAN",
+  "version": "1.0.0",
+  "description": "Infinity AutoLAN - 多网络与 VPN 智能自动切换",
+  "main": "src/main/main.js",
+  "author": "Infinity (zssx)",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "start:min": "electron . --minimized"
+  },
+  "devDependencies": {
+    "electron": "^38.0.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "com.infinity.autolan",
+    "productName": "AutoLAN",
+    "copyright": "Copyright (c) 2026 Infinity",
+    "directories": {
+      "output": "dist",
+      "buildResources": "resources"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/native",
+        "to": "native"
+      },
+      {
+        "from": "resources/drivers",
+        "to": "drivers"
+      },
+      {
+        "from": "resources/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
+    "win": {
+      "icon": "resources/icon.ico",
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "requestedExecutionLevel": "requireAdministrator",
+      "signAndEditExecutable": true
+    },
+    "portable": {
+      "artifactName": "AutoLAN.exe"
+    }
+  }
+}

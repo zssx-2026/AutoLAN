@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self';" />
+  <title>Infinity AutoLAN</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <div class="bg-orbs">
+      <div class="orb orb-a"></div>
+      <div class="orb orb-b"></div>
+      <div class="orb orb-c"></div>
+    </div>
+
+    <header class="titlebar">
+      <div class="tb-left drag">
+        <div class="logo">
+          <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <defs>
+              <linearGradient id="lg1" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#7aa2ff"/><stop offset="1" stop-color="#9a6bff"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="28" height="28" rx="9" fill="url(#lg1)" opacity="0.95"/>
+            <path d="M9 21.5c3.6-6.5 10.4-8.5 15-6.2" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+            <path d="M11 16.5c2.6-4.2 7.5-5.4 11-3.6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" opacity="0.8"/>
+            <circle cx="21.5" cy="21.5" r="2.2" fill="#fff"/>
+          </svg>
+        </div>
+        <div class="tb-title">Infinity <span>AutoLAN</span></div>
+        <div class="tb-version" id="tb-version"></div>
+      </div>
+      <div class="tb-center drag">
+        <div class="egress-pill" id="egress-pill">
+          <span class="dot dot-unknown" id="egress-dot"></span>
+          <span id="egress-text">正在探测网络…</span>
+          <span class="egress-ms" id="egress-ms"></span>
+        </div>
+      </div>
+      <div class="tb-right">
+        <button class="tb-btn" id="btn-min" title="最小化">
+          <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+        <button class="tb-btn" id="btn-max" title="最大化">
+          <svg viewBox="0 0 12 12" width="12" height="12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>
+        </button>
+        <button class="tb-btn tb-close" id="btn-close" title="关闭">
+          <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <aside class="sidebar">
+        <nav class="nav" id="nav"></nav>
+        <div class="side-foot">
+          <div class="acct-mini" id="acct-mini"></div>
+        </div>
+      </aside>
+      <main class="content" id="content">
+        <div class="page" id="page"></div>
+      </main>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-root"></div>
+  <div class="toasts" id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

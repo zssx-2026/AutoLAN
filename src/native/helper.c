@@ -303,20 +303,49 @@ static void cmd_adapters(void) {
 /* ------------------------------------------------------------------ */
 /* metric                                                              */
 /* ------------------------------------------------------------------ */
+static int run_hidden(WCHAR *cmd) {
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!ok) return -1;
+    WaitForSingleObject(pi.hProcess, 8000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int)code;
+}
+
 static int cmd_metric(DWORD ifindex, DWORD metric, BOOL autoFlag, int family) {
-    MIB_IPINTERFACE_ROW row;
-    memset(&row, 0, sizeof(row));
-    row.Family = (family == 6) ? AF_INET6 : AF_INET;
-    row.InterfaceIndex = ifindex;
-    DWORD rc = GetIpInterfaceEntry(&row);
-    if (rc != NO_ERROR) {
-        printf("{\"ok\":false,\"error\":%lu,\"stage\":\"get\"}\n", (unsigned long)rc);
-        return 1;
+    DWORD rc = ERROR_INVALID_PARAMETER;
+    for (int attempt = 0; attempt < 2 && rc != NO_ERROR; attempt++) {
+        MIB_IPINTERFACE_ROW row;
+        memset(&row, 0, sizeof(row));
+        InitializeIpInterfaceEntry(&row);
+        row.Family = (family == 6) ? AF_INET6 : AF_INET;
+        row.InterfaceIndex = ifindex;
+        rc = GetIpInterfaceEntry(&row);
+        if (rc != NO_ERROR) break;
+        row.UseAutomaticMetric = autoFlag ? TRUE : FALSE;
+        if (!autoFlag) row.Metric = metric;
+        row.SitePrefixLength = 0;
+        rc = SetIpInterfaceEntry(&row);
     }
-    row.UseAutomaticMetric = autoFlag ? TRUE : FALSE;
-    row.Metric = metric;
-    if (family == 6) row.SitePrefixLength = 0;
-    rc = SetIpInterfaceEntry(&row);
+    if (rc != NO_ERROR) {
+        /* fallback: netsh (works on all Windows 10/11 builds) */
+        WCHAR cmd[512];
+        if (autoFlag) {
+            _snwprintf(cmd, 511, L"netsh.exe interface ipv%ls set interface interface=%lu metric=automatic", family == 6 ? L"6" : L"4", (unsigned long)ifindex);
+        } else {
+            _snwprintf(cmd, 511, L"netsh.exe interface ipv%ls set interface interface=%lu metric=%lu", family == 6 ? L"6" : L"4", (unsigned long)ifindex, (unsigned long)metric);
+        }
+        cmd[511] = 0;
+        int code = run_hidden(cmd);
+        if (code == 0) rc = NO_ERROR;
+    }
     printf("{\"ok\":%s,\"error\":%lu}\n", rc == NO_ERROR ? "true" : "false", (unsigned long)rc);
     return rc == NO_ERROR ? 0 : 1;
 }

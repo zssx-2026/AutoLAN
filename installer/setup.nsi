@@ -49,7 +49,7 @@ Section "Infinity AutoLAN 主程序" SecMain
   Sleep 400
   SetOutPath "$INSTDIR"
   DetailPrint "正在复制 Infinity AutoLAN 主程序…"
-  File /r "..\dist\win-unpacked\*.*"
+  File /r "..\dist2\win-unpacked\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateDirectory "$SMPROGRAMS\Infinity AutoLAN"

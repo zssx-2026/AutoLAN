@@ -91,8 +91,8 @@ function defaults() {
     update: {
       checkOnStart: true,
       manifestUrls: [
+        'https://api.github.com/repos/zssx-2026/AutoLAN/releases/latest',
         'https://gitee.com/zssx2026/autolan/raw/main/latest.json',
-        'https://raw.githubusercontent.com/zssx-2026/AutoLAN/main/latest.json',
       ],
     },
   };

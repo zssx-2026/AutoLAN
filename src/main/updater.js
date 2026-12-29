@@ -33,12 +33,14 @@ async function checkForUpdates(store, logger, currentVersion) {
   const urls = store.get().update.manifestUrls || [];
   for (const url of urls) {
     const data = await fetchJson(url);
-    if (!data || !data.version) continue;
-    const hasUpdate = compareVersions(data.version, currentVersion) > 0;
-    logger.info('update', `检查更新: 当前 ${currentVersion}，最新 ${data.version} (${url})`);
+    if (!data) continue;
+    const latest = data.version || (data.tag_name ? String(data.tag_name).replace(/^v/i, '') : '');
+    if (!latest) continue;
+    const hasUpdate = compareVersions(latest, currentVersion) > 0;
+    logger.info('update', `检查更新: 当前 ${currentVersion}，最新 ${latest} (${url})`);
     return {
-      ok: true, hasUpdate, current: currentVersion, latest: data.version,
-      url: data.url || data.download || '', notes: data.notes || '', publishedAt: data.publishedAt || '', source: url,
+      ok: true, hasUpdate, current: currentVersion, latest,
+      url: data.url || data.html_url || data.download || '', notes: data.notes || data.body || '', publishedAt: data.publishedAt || data.published_at || '', source: url,
     };
   }
   logger.warn('update', '检查更新失败：无法获取版本信息');

@@ -31,14 +31,14 @@ BrandingText "Infinity AutoLAN ${VERSION}"
 Var UpdateVer
 
 Function .onInit
-  ; ---- 运行前检查更新（PowerShell + 直连 GitHub/Gitee 的 latest.json）----
+  ; ---- 运行前检查更新（PowerShell：GitHub Releases API / Gitee latest.json）----
   DetailPrint "正在检查更新…"
   StrCpy $0 "$TEMP\autolan_update_check.ps1"
   FileOpen $1 $0 w
   FileWrite $1 'param([string]$$Current)$\r$\n'
   FileWrite $1 '$$ProgressPreference = "SilentlyContinue"$\r$\n'
-  FileWrite $1 '$$urls = @("https://gitee.com/zssx2026/autolan/raw/main/latest.json","https://raw.githubusercontent.com/zssx-2026/AutoLAN/main/latest.json")$\r$\n'
-  FileWrite $1 'foreach($$u in $$urls){ try { $$r = Invoke-RestMethod -Uri $$u -TimeoutSec 6 -UseBasicParsing; if($$r.version){ if([version]$$r.version -gt [version]$$Current){ Write-Output $$r.version; exit 2 }; exit 0 } } catch {} }$\r$\n'
+  FileWrite $1 '$$urls = @("https://api.github.com/repos/zssx-2026/AutoLAN/releases/latest","https://gitee.com/zssx2026/autolan/raw/main/latest.json")$\r$\n'
+  FileWrite $1 'foreach($$u in $$urls){ try { $$r = Invoke-RestMethod -Uri $$u -TimeoutSec 7 -UseBasicParsing -Headers @{"User-Agent"="AutoLAN"} -ErrorAction Stop; if($$r.version){ $$v = $$r.version } elseif($$r.tag_name){ $$v = $$r.tag_name -replace "^v","" } else { $$v = "" }; if($$v){ if([version]$$v -gt [version]$$Current){ Write-Output $$v; exit 2 }; exit 0 } } catch {} }$\r$\n'
   FileWrite $1 'exit 0$\r$\n'
   FileClose $1
   nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$TEMP\autolan_update_check.ps1" -Current "${VERSION}"'

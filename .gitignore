@@ -5,3 +5,5 @@ AutoLAN.exe
 AutoLAN_Setup.exe
 logs/
 *.log
+dist2/
+up*.json

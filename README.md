@@ -11,6 +11,7 @@
 - **Infinity 账号**：应用内直接登录 / 注册 / 两步验证（Ologin 接口），会话 Cookie 使用 Windows DPAPI 加密保存。
 - **Infinity AutoLAN 网络适配器**：基于 Wintun 的 TUN 虚拟网卡（安装包可选组件）。
 - **Infinity AutoLAN 网络驱动**：基于 WinDivert 的转发驱动（安装包可选组件）。
+- **Infinity AutoLAN TUN 转发引擎**：Wintun 会话收包 + WinDivert NAT 转发；TUN 适配器上自动添加低优先级默认路由（跃点 9999，不影响物理默认出口），按规则/最快链路选择出口，支持按 PID 固定出口、UDP/TCP 流超时回收、进出包校验和重算与调试开关 `AUTOLAN_TUN_DEBUG=1`。在规则/进程绑定中选择 “Infinity AutoLAN（TUN 智能出口）” 即可让该程序流量走 TUN。
 - **完备日志**：实时滚动、级别/分类/关键词过滤、暂停、清空、导出、按天滚动归档。
 - **全设置可调**：所有设置即时生效并持久化到 `%APPDATA%\Infinity\AutoLAN\settings.json`。
 - **UAC**：自动请求管理员权限重启，可选择“始终以管理员身份运行”。
@@ -44,4 +45,5 @@ npx electron-builder --win --x64          # 产出 dist/win-unpacked 与 dist/Au
 ## 说明
 
 - 全局优先切换（接口跃点）需要管理员权限；普通进程的按进程绑定无需管理员权限。
-- TUN 适配器组件会创建名为 `Infinity AutoLAN` 的 Wintun 虚拟网卡；透明转发引擎基于 WinDivert 的 NAT 数据面仍在持续完善中。
+- TUN 适配器组件会创建名为 `Infinity AutoLAN` 的 Wintun 虚拟网卡；TUN 模式需要管理员权限（Wintun + WinDivert），在 设置 → Infinity AutoLAN TUN 适配器 中开启。
+- 自带策略路由的 VPN 可能优先于接口跃点，这类场景请用规则把进程绑定到指定适配器。

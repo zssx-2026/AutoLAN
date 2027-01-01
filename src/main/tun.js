@@ -4,7 +4,6 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const paths = require('./paths');
-const helper = require('./helper');
 
 class TunService extends EventEmitter {
   constructor(store, logger) {
@@ -12,7 +11,9 @@ class TunService extends EventEmitter {
     this.store = store;
     this.logger = logger;
     this.child = null;
-    this.state = { running: false, adapterName: '', ifIndex: 0, pipe: '', error: '' };
+    this.state = { running: false, adapterName: '', ifIndex: 0, ip: '', error: '', stats: null };
+    this.lastPolicy = '';
+    this.startedAt = 0;
   }
 
   snapshot() {
@@ -25,6 +26,7 @@ class TunService extends EventEmitter {
       enabled: !!s.tun.enabled,
       hasWintun: fs.existsSync(paths.wintunPath()),
       hasWindivert: fs.existsSync(path.join(paths.windivertDir(), 'InfinityAutoLANDriver.dll')),
+      engine: true,
     };
   }
 
@@ -37,16 +39,26 @@ class TunService extends EventEmitter {
     if (this.child) return { ok: true, ...this.state };
     const s = this.store.get();
     const wintun = paths.wintunPath();
+    const windivert = path.join(paths.windivertDir(), 'InfinityAutoLANDriver.dll');
     if (!fs.existsSync(wintun)) {
-      this.emitState({ error: '未找到 InfinityAutoLANAdapter.dll，请安装“Infinity AutoLAN 网络适配器”组件' });
-      this.logger.error('tun', '启动失败：wintun.dll 不存在');
-      return { ok: false, error: 'wintun-missing' };
+      const err = '未找到 InfinityAutoLANAdapter.dll，请安装“Infinity AutoLAN 网络适配器”组件';
+      this.emitState({ error: err });
+      this.logger.error('tun', err);
+      return { ok: false, error: err };
     }
-    this.logger.info('tun', `创建 TUN 适配器 "${s.tun.adapterName}" (${s.tun.ip}/${s.tun.prefix})`);
-    const child = spawn(paths.helperPath(), ['adapter-host', s.tun.adapterName, s.tun.ip, String(s.tun.prefix), wintun], {
-      windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    if (!fs.existsSync(windivert)) {
+      const err = '未找到 InfinityAutoLANDriver.dll，请安装“Infinity AutoLAN 网络驱动”组件';
+      this.emitState({ error: err });
+      this.logger.error('tun', err);
+      return { ok: false, error: err };
+    }
+    this.logger.info('tun', `启动 TUN 转发引擎 "${s.tun.adapterName}" (${s.tun.ip}/${s.tun.prefix})`);
+    const child = spawn(paths.helperPath(), ['tun-engine', s.tun.adapterName, wintun, windivert, s.tun.ip, String(s.tun.prefix)], {
+      windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    this.startedAt = Date.now();
+    this.lastPolicy = '';
     let buf = '';
     child.stdout.on('data', (d) => {
       buf += d.toString('utf8');
@@ -58,24 +70,26 @@ class TunService extends EventEmitter {
         try {
           const j = JSON.parse(line);
           if (j.ok) {
-            this.emitState({ running: true, adapterName: s.tun.adapterName, ifIndex: j.ifIndex || 0, error: '' });
-            this.logger.success('tun', `TUN 适配器就绪: ${s.tun.adapterName} (ifIndex ${j.ifIndex || '?'})`);
+            this.emitState({ running: true, adapterName: s.tun.adapterName, ifIndex: j.ifIndex || 0, ip: j.ip || s.tun.ip, error: '' });
+            this.logger.success('tun', `TUN 转发引擎就绪: ${s.tun.adapterName} (ifIndex ${j.ifIndex || '?'})，NAT 端口 ${40000}-${60000}`);
+          } else if (j.ok === false) {
+            const msg = j.error === 'windivert-open' ? 'WinDivert 打开失败（需要管理员权限）' : (j.error || 'unknown');
+            this.emitState({ running: false, error: msg });
+            this.logger.error('tun', `TUN 转发引擎启动失败: ${msg}`, JSON.stringify(j));
           }
-          if (j.pipe) {
-            this.emitState({ pipe: j.pipe });
-          }
-          if (j.ok === false) {
-            this.emitState({ running: false, error: j.error || 'create-failed' });
-            this.logger.error('tun', `TUN 适配器创建失败: ${j.error || 'unknown'}`);
+          if (j.stats) {
+            this.state = { ...this.state, stats: j.stats };
+            this.emit('state', this.snapshot());
           }
         } catch (_) { /* ignore */ }
       }
     });
     child.stderr.on('data', () => { /* ignore */ });
+    child.stdin.on('error', () => { /* ignore */ });
     child.on('exit', (code) => {
       if (this.child === child) this.child = null;
-      this.emitState({ running: false, pipe: '' });
-      this.logger.info('tun', `TUN 适配器已停止 (code ${code})`);
+      this.emitState({ running: false, stats: null });
+      this.logger.info('tun', `TUN 转发引擎已停止 (code ${code})`);
     });
     const ok = await new Promise((resolve) => {
       const t = setTimeout(() => resolve(false), 6000);
@@ -84,7 +98,23 @@ class TunService extends EventEmitter {
         if (!this.child) { clearTimeout(t); clearInterval(check); resolve(false); }
       }, 100);
     });
+    if (!ok && this.child) {
+      try { this.child.kill(); } catch (_) { /* ignore */ }
+      this.child = null;
+      this.emitState({ running: false });
+    }
     return { ok, ...this.state };
+  }
+
+  pushPolicy(lines) {
+    if (!this.child || !this.child.stdin || !this.state.running) return false;
+    const text = (Array.isArray(lines) ? lines : []).join('\n') + '\n';
+    if (text === this.lastPolicy) return true;
+    this.lastPolicy = text;
+    try {
+      this.child.stdin.write(text);
+      return true;
+    } catch (_) { return false; }
   }
 
   async stop() {
@@ -93,21 +123,16 @@ class TunService extends EventEmitter {
       return { ok: true };
     }
     const child = this.child;
-    this.logger.info('tun', '正在停止 TUN 适配器…');
-    try {
-      if (this.state.pipe) {
-        await new Promise((resolve) => {
-          const net = require('net');
-          const c = net.connect(this.state.pipe, () => { c.write('quit\n'); });
-          c.on('data', () => { c.end(); resolve(); });
-          c.on('error', () => resolve());
-          setTimeout(() => { try { c.destroy(); } catch (_) { /* ignore */ } resolve(); }, 1500);
-        });
-      }
-    } catch (_) { /* ignore */ }
-    try { child.kill(); } catch (_) { /* ignore */ }
+    this.logger.info('tun', '正在停止 TUN 转发引擎…');
+    try { child.stdin.write('quit\n'); } catch (_) { /* ignore */ }
+    await new Promise((resolve) => {
+      let done = false;
+      const fin = () => { if (!done) { done = true; resolve(); } };
+      child.once('exit', fin);
+      setTimeout(() => { try { child.kill(); } catch (_) { /* ignore */ } fin(); }, 1500);
+    });
     this.child = null;
-    this.emitState({ running: false, pipe: '' });
+    this.emitState({ running: false, stats: null });
     return { ok: true };
   }
 }

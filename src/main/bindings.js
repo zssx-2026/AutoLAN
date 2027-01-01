@@ -109,12 +109,12 @@ class BindingService extends EventEmitter {
 
   resolveTarget(adapterGuid) {
     const s = this.store.get();
+    if (adapterGuid && adapterGuid !== 'auto') {
+      const exact = this.adapters.get(adapterGuid);
+      if (exact && exact.connected && exact.ipv4 && exact.ipv4.length) return exact;
+    }
     const cands = this.adapters.candidates(s);
     if (!cands.length) return null;
-    if (adapterGuid && adapterGuid !== 'auto') {
-      const exact = cands.find((a) => a.guid === adapterGuid);
-      if (exact) return exact;
-    }
     if (s.auto.perProcess && s.auto.enabled) {
       const best = this.probes.getBestSmart(cands);
       if (best) return best.adapter;

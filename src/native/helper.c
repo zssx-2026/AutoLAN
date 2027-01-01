@@ -948,6 +948,7 @@ static int cmd_adapter_remove(int argc, char **argv) {
 /* ------------------------------------------------------------------ */
 /* WinDivert driver install                                            */
 /* ------------------------------------------------------------------ */
+static void fix_driver_service(const char *driverDllPath8);
 static int cmd_driver_install(int argc, char **argv) {
     WCHAR dll[MAX_PATH];
     if (argc > 2) {
@@ -966,6 +967,7 @@ static int cmd_driver_install(int argc, char **argv) {
     typedef BOOL (WINAPI *WinDivertClose_t)(HANDLE);
     WinDivertClose_t wc = (WinDivertClose_t)(void *)GetProcAddress(wd, "WinDivertClose");
     if (!wo || !wc) { printf("{\"ok\":false,\"error\":\"api\"}\n"); return 1; }
+    if (argc > 2) fix_driver_service(argv[2]);
     HANDLE h = wo("false", 0, 0, 0);
     if (h == INVALID_HANDLE_VALUE) {
         printf("{\"ok\":false,\"error\":\"open\",\"gle\":%lu}\n", (unsigned long)GetLastError());
@@ -1010,6 +1012,788 @@ static int cmd_elevate(int argc, char **argv) {
 }
 
 /* ------------------------------------------------------------------ */
+/* TUN NAT engine (Wintun + WinDivert)                                 */
+/* ------------------------------------------------------------------ */
+typedef void *WINTUN_SESSION_HANDLE;
+typedef WINTUN_SESSION_HANDLE (WINAPI *WintunStartSession_t)(WINTUN_ADAPTER_HANDLE, DWORD);
+typedef void (WINAPI *WintunEndSession_t)(WINTUN_SESSION_HANDLE);
+typedef HANDLE (WINAPI *WintunGetReadWaitEvent_t)(WINTUN_SESSION_HANDLE);
+typedef BYTE *(WINAPI *WintunReceivePacket_t)(WINTUN_SESSION_HANDLE, UINT32 *);
+typedef void (WINAPI *WintunReleaseReceivePacket_t)(WINTUN_SESSION_HANDLE, const BYTE *);
+typedef BYTE *(WINAPI *WintunAllocateSendPacket_t)(WINTUN_SESSION_HANDLE, UINT32);
+typedef void (WINAPI *WintunSendPacket_t)(WINTUN_SESSION_HANDLE, const BYTE *);
+
+typedef struct { UINT32 IfIdx; UINT32 SubIfIdx; } WD_NETWORK;
+typedef struct {
+    INT64 Timestamp;
+    UINT32 Layer:8; UINT32 Event:8; UINT32 Sniffed:1; UINT32 Outbound:1; UINT32 Loopback:1;
+    UINT32 Impostor:1; UINT32 IPv6:1; UINT32 IPChecksum:1; UINT32 TCPChecksum:1; UINT32 UDPChecksum:1;
+    UINT32 Reserved1:8; UINT32 Reserved2;
+    union { WD_NETWORK Network; UINT8 Reserved3[64]; };
+} WD_ADDRESS;
+
+typedef HANDLE (WINAPI *WinDivertOpen_t)(const char *, int, short, UINT64);
+typedef BOOL (WINAPI *WinDivertRecv_t)(HANDLE, void *, UINT, UINT *, WD_ADDRESS *);
+typedef BOOL (WINAPI *WinDivertSend_t)(HANDLE, const void *, UINT, UINT *, const WD_ADDRESS *);
+typedef BOOL (WINAPI *WinDivertShutdown_t)(HANDLE, int);
+typedef BOOL (WINAPI *WinDivertClose_t)(HANDLE);
+
+#define NAT_MAX 4096
+#define NAT_PORT_MIN 48000
+#define NAT_PORT_MAX 49000
+
+typedef struct {
+    int used;
+    UINT8 proto;
+    UINT32 clientIp;
+    UINT16 clientPort;
+    UINT32 remoteIp;
+    UINT16 remotePort;
+    UINT16 natPort;
+    UINT32 egressIp;
+    UINT32 egressIf;
+    UINT64 lastSeen;
+    DWORD pid;
+} NatEntry;
+
+typedef struct { DWORD pid; UINT32 ip; UINT32 ifIdx; } PidEgress;
+
+static NatEntry g_nat[NAT_MAX];
+static CRITICAL_SECTION g_natLock;
+static PidEgress g_pidEgress[512];
+static int g_pidEgressN = 0;
+static int g_haveDefault = 0;
+static UINT32 g_defIp = 0, g_defIf = 0;
+static UINT32 g_portCursor = 0;
+static volatile LONG g_engineStop = 0;
+static HANDLE g_wdRecv = INVALID_HANDLE_VALUE, g_wdSend = INVALID_HANDLE_VALUE;
+static WINTUN_SESSION_HANDLE g_session = NULL;
+static WintunAllocateSendPacket_t fnAlloc = NULL;
+static WintunSendPacket_t fnSend = NULL;
+static WinDivertSend_t fnWDSend = NULL;
+static WinDivertRecv_t fnWDRecv = NULL;
+static WinDivertShutdown_t fnWDShutdown = NULL;
+static WinDivertClose_t fnWDClose = NULL;
+static UINT32 g_tunIf = 0;
+static UINT32 g_tunIpNet = 0;
+static volatile LONG g_statTx = 0, g_statRx = 0, g_statDrop = 0, g_statNoEgress = 0;
+static volatile LONG g_statFlows = 0;
+static volatile LONG g_dbgOut = 0, g_dbgIn = 0;
+static int g_tunDebug = 0;
+
+static UINT64 now_ms(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER li;
+    li.LowPart = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+    return (UINT64)((li.QuadPart - 116444736000000000ULL) / 10000ULL);
+}
+
+static UINT32 csum_part(UINT32 sum, const BYTE *p, int len) {
+    while (len > 1) { sum += ((UINT32)p[0] << 8) | p[1]; p += 2; len -= 2; }
+    if (len == 1) sum += ((UINT32)p[0] << 8);
+    return sum;
+}
+static UINT16 csum_fin(UINT32 sum) {
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (UINT16)(~sum & 0xFFFF);
+}
+static void fix_ip_checksum(BYTE *pkt) {
+    int ihl = (pkt[0] & 0x0f) * 4;
+    if (ihl < 20 || ihl > 60) return;
+    pkt[10] = 0; pkt[11] = 0;
+    UINT16 c = htons(csum_fin(csum_part(0, pkt, ihl)));
+    memcpy(pkt + 10, &c, 2);
+}
+static void fix_l4_checksum(BYTE *pkt) {
+    int ihl = (pkt[0] & 0x0f) * 4;
+    UINT16 tot = (UINT16)((pkt[2] << 8) | pkt[3]);
+    UINT8 proto = pkt[9];
+    int segLen = (int)tot - ihl;
+    if (segLen < 8) return;
+    BYTE *seg = pkt + ihl;
+    UINT16 old = 0;
+    if (proto == 6) {
+        old = (UINT16)((seg[16] << 8) | seg[17]);
+        seg[16] = 0; seg[17] = 0;
+    } else if (proto == 17) {
+        old = (UINT16)((seg[6] << 8) | seg[7]);
+        if (old == 0) return;
+        seg[6] = 0; seg[7] = 0;
+    } else return;
+    UINT32 sum = 0;
+    sum = csum_part(sum, pkt + 12, 8);
+    sum += proto;
+    sum += (UINT32)segLen;
+    sum = csum_part(sum, seg, segLen);
+    UINT16 c = htons(csum_fin(sum));
+    if (proto == 6) memcpy(seg + 16, &c, 2);
+    else memcpy(seg + 6, &c, 2);
+}
+
+static BOOL iface_ipv4(DWORD ifIndex, UINT32 *ipOut) {
+    ULONG size = 32 * 1024;
+    IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(size);
+    BOOL found = FALSE;
+    if (!aa) return FALSE;
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &size) == NO_ERROR) {
+        for (IP_ADAPTER_ADDRESSES *p = aa; p; p = p->Next) {
+            if (p->IfIndex != ifIndex) continue;
+            for (IP_ADAPTER_UNICAST_ADDRESS *u = p->FirstUnicastAddress; u; u = u->Next) {
+                if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+                    *ipOut = sin->sin_addr.s_addr;
+                    found = TRUE;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    free(aa);
+    return found;
+}
+
+static BOOL pick_egress(UINT32 remoteNet, UINT32 *ipOut, UINT32 *ifOut) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = remoteNet;
+    DWORD bestIf = 0;
+    if (GetBestInterfaceEx((struct sockaddr *)&sa, &bestIf) == NO_ERROR && bestIf && bestIf != g_tunIf) {
+        UINT32 ip = 0;
+        if (iface_ipv4(bestIf, &ip)) { *ipOut = ip; *ifOut = bestIf; return TRUE; }
+    }
+    /* fallback: lowest-metric connected non-TUN adapter with an IPv4 address */
+    ULONG size = 32 * 1024;
+    IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(size);
+    if (!aa) return FALSE;
+    BOOL found = FALSE;
+    DWORD bestMetric = 0xFFFFFFFFu;
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, aa, &size) == NO_ERROR) {
+        for (IP_ADAPTER_ADDRESSES *p = aa; p; p = p->Next) {
+            if (p->IfIndex == g_tunIf) continue;
+            if (p->OperStatus != IfOperStatusUp) continue;
+            UINT32 ip = 0;
+            for (IP_ADAPTER_UNICAST_ADDRESS *u = p->FirstUnicastAddress; u; u = u->Next) {
+                if (u->Address.lpSockaddr && u->Address.lpSockaddr->sa_family == AF_INET) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)u->Address.lpSockaddr;
+                    if ((sin->sin_addr.s_addr & 0xFF) == 169) continue; /* APIPA */
+                    ip = sin->sin_addr.s_addr;
+                    break;
+                }
+            }
+            if (!ip) continue;
+            MIB_IPINTERFACE_ROW row;
+            memset(&row, 0, sizeof(row));
+            row.Family = AF_INET;
+            row.InterfaceIndex = p->IfIndex;
+            DWORD metric = 100;
+            if (GetIpInterfaceEntry(&row) == NO_ERROR) metric = row.Metric;
+            if (!found || metric < bestMetric) {
+                found = TRUE;
+                bestMetric = metric;
+                *ipOut = ip;
+                *ifOut = p->IfIndex;
+            }
+        }
+    }
+    free(aa);
+    return found;
+}
+
+static DWORD pid_by_port(UINT8 proto, UINT16 portNet, UINT32 clientIpNet) {
+    DWORD pid = 0;
+    if (proto == 6) {
+        DWORD sz = 0;
+        GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+        DWORD len = sz + 8192;
+        MIB_TCPTABLE_OWNER_PID *t = (MIB_TCPTABLE_OWNER_PID *)malloc(len);
+        if (t && GetExtendedTcpTable(t, &len, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+            for (DWORD i = 0; i < t->dwNumEntries; i++) {
+                MIB_TCPROW_OWNER_PID *r = &t->table[i];
+                if ((UINT16)r->dwLocalPort == portNet && r->dwLocalAddr == clientIpNet) { pid = r->dwOwningPid; break; }
+            }
+        }
+        free(t);
+    } else if (proto == 17) {
+        DWORD sz = 0;
+        GetExtendedUdpTable(NULL, &sz, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0);
+        DWORD len = sz + 8192;
+        MIB_UDPTABLE_OWNER_PID *t = (MIB_UDPTABLE_OWNER_PID *)malloc(len);
+        if (t && GetExtendedUdpTable(t, &len, FALSE, AF_INET, UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
+            for (DWORD i = 0; i < t->dwNumEntries; i++) {
+                MIB_UDPROW_OWNER_PID *r = &t->table[i];
+                if ((UINT16)r->dwLocalPort == portNet && r->dwLocalAddr == clientIpNet) { pid = r->dwOwningPid; break; }
+            }
+        }
+        free(t);
+    }
+    return pid;
+}
+
+static BOOL resolve_egress(DWORD pid, UINT32 remoteNet, UINT32 *ipOut, UINT32 *ifOut) {
+    for (int i = 0; i < g_pidEgressN; i++) {
+        if (g_pidEgress[i].pid == pid && pid != 0) {
+            *ipOut = g_pidEgress[i].ip;
+            *ifOut = g_pidEgress[i].ifIdx;
+            return TRUE;
+        }
+    }
+    if (g_haveDefault) { *ipOut = g_defIp; *ifOut = g_defIf; return TRUE; }
+    return pick_egress(remoteNet, ipOut, ifOut);
+}
+
+static void nat_expire(UINT64 now) {
+    for (int i = 0; i < NAT_MAX; i++) {
+        NatEntry *e = &g_nat[i];
+        if (!e->used) continue;
+        UINT64 idle = now - e->lastSeen;
+        UINT64 ttl = e->proto == 6 ? 240000ULL : 60000ULL;
+        if (idle > ttl) { e->used = 0; g_statFlows--; }
+    }
+}
+
+static NatEntry *nat_find_out(UINT8 proto, UINT16 clientPort, UINT32 remoteIp, UINT16 remotePort) {
+    for (int i = 0; i < NAT_MAX; i++) {
+        NatEntry *e = &g_nat[i];
+        if (!e->used) continue;
+        if (e->proto == proto && e->clientPort == clientPort && e->remoteIp == remoteIp && e->remotePort == remotePort) return e;
+    }
+    return NULL;
+}
+
+static NatEntry *nat_find_in(UINT8 proto, UINT16 natPort, UINT32 remoteIp, UINT16 remotePort) {
+    for (int i = 0; i < NAT_MAX; i++) {
+        NatEntry *e = &g_nat[i];
+        if (!e->used) continue;
+        if (e->proto == proto && e->natPort == natPort && e->remoteIp == remoteIp && e->remotePort == remotePort) return e;
+    }
+    return NULL;
+}
+
+static NatEntry *nat_create(UINT8 proto, UINT32 clientIp, UINT16 clientPort, UINT32 remoteIp, UINT16 remotePort) {
+    int slot = -1;
+    for (int i = 0; i < NAT_MAX; i++) if (!g_nat[i].used) { slot = i; break; }
+    if (slot < 0) { nat_expire(now_ms()); for (int i = 0; i < NAT_MAX; i++) if (!g_nat[i].used) { slot = i; break; } }
+    if (slot < 0) return NULL;
+    UINT16 port = 0;
+    for (int tries = 0; tries < (NAT_PORT_MAX - NAT_PORT_MIN); tries++) {
+        UINT16 cand = (UINT16)(NAT_PORT_MIN + (g_portCursor++ % (UINT32)(NAT_PORT_MAX - NAT_PORT_MIN)));
+        UINT16 candNet = htons(cand);
+        int busy = 0;
+        for (int i = 0; i < NAT_MAX; i++) {
+            if (g_nat[i].used && g_nat[i].natPort == candNet && g_nat[i].proto == proto) { busy = 1; break; }
+        }
+        if (!busy) { port = cand; break; }
+    }
+    if (!port) return NULL;
+    DWORD pid = pid_by_port(proto, clientPort, clientIp);
+    UINT32 eip = 0, eif = 0;
+    if (!resolve_egress(pid, remoteIp, &eip, &eif)) { g_statNoEgress++; return NULL; }
+    NatEntry *e = &g_nat[slot];
+    memset(e, 0, sizeof(*e));
+    e->used = 1;
+    e->proto = proto;
+    e->clientIp = clientIp;
+    e->clientPort = clientPort;
+    e->remoteIp = remoteIp;
+    e->remotePort = remotePort;
+    e->natPort = htons(port);
+    e->egressIp = eip;
+    e->egressIf = eif;
+    e->lastSeen = now_ms();
+    e->pid = pid;
+    g_statFlows++;
+    return e;
+}
+
+static void process_tun_packet(BYTE *pkt, UINT32 len) {
+    if (len < 20) { g_statDrop++; return; }
+    if ((pkt[0] >> 4) != 4) { g_statDrop++; return; }
+    UINT32 ihl = (UINT32)(pkt[0] & 0x0f) * 4;
+    if (ihl < 20 || ihl + 8 > len) { g_statDrop++; return; }
+    UINT32 tot = ((UINT32)pkt[2] << 8) | pkt[3];
+    if (tot < ihl + 8 || tot > len) { g_statDrop++; return; }
+    UINT8 proto = pkt[9];
+    if (proto != 6 && proto != 17) { g_statDrop++; return; }
+    UINT32 src, dst;
+    memcpy(&src, pkt + 12, 4);
+    memcpy(&dst, pkt + 16, 4);
+    UINT16 sport, dport;
+    memcpy(&sport, pkt + ihl, 2);
+    memcpy(&dport, pkt + ihl + 2, 2);
+    if (sport == 0 || dport == 0) { g_statDrop++; return; }
+    {
+        UINT32 dhost = ntohl(dst);
+        if ((dhost >> 24) >= 224) { g_statDrop++; return; }                      /* multicast / broadcast */
+        if ((dhost >> 8) == (ntohl(g_tunIpNet) >> 8)) { g_statDrop++; return; }  /* TUN subnet */
+    }
+
+    EnterCriticalSection(&g_natLock);
+    NatEntry *e = nat_find_out(proto, sport, dst, dport);
+    if (!e) e = nat_create(proto, src, sport, dst, dport);
+    if (!e) { LeaveCriticalSection(&g_natLock); g_statDrop++; return; }
+    UINT32 egressIp = e->egressIp, egressIf = e->egressIf;
+    UINT16 natPort = e->natPort;
+    e->lastSeen = now_ms();
+    LeaveCriticalSection(&g_natLock);
+
+    BYTE ttl = pkt[8];
+    if (ttl <= 1) { g_statDrop++; return; }
+    pkt[8] = (BYTE)(ttl - 1);
+    memcpy(pkt + 12, &egressIp, 4);
+    memcpy(pkt + ihl, &natPort, 2);
+    fix_ip_checksum(pkt);
+    fix_l4_checksum(pkt);
+
+    WD_ADDRESS addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.Outbound = 1;
+    addr.Layer = 0;
+    addr.Network.IfIdx = egressIf;
+    addr.Network.SubIfIdx = 0;
+    UINT sent = 0;
+    BOOL sok = fnWDSend(g_wdSend, pkt, tot, &sent, &addr);
+    if (sok) g_statTx++;
+    else g_statDrop++;
+    if (g_tunDebug && InterlockedIncrement(&g_dbgOut) <= 40) {
+        struct in_addr sa, da, ea;
+        sa.s_addr = src; da.s_addr = dst; ea.s_addr = egressIp;
+        char s1[32], s2[32], s3[32];
+        inet_ntop(AF_INET, &sa, s1, sizeof(s1));
+        inet_ntop(AF_INET, &da, s2, sizeof(s2));
+        inet_ntop(AF_INET, &ea, s3, sizeof(s3));
+        printf("{\"dbg\":\"out\",\"p\":%d,\"src\":\"%s:%u\",\"dst\":\"%s:%u\",\"egress\":\"%s\",\"if\":%lu,\"ok\":%s,\"gle\":%lu}\n",
+               (int)proto, s1, (unsigned)ntohs(sport), s2, (unsigned)ntohs(dport), s3, (unsigned long)egressIf, sok ? "true" : "false", (unsigned long)GetLastError());
+        fflush(stdout);
+    }
+}
+
+static void process_wd_packet(BYTE *pkt, UINT len, WD_ADDRESS *addr) {
+    if (g_tunDebug && InterlockedIncrement(&g_dbgIn) <= 40 && len >= 20 && (pkt[0] >> 4) == 4) {
+        UINT32 ihl0 = (UINT32)(pkt[0] & 0x0f) * 4;
+        if (ihl0 >= 20 && ihl0 + 4 <= len) {
+            struct in_addr a1, a2;
+            memcpy(&a1, pkt + 12, 4); memcpy(&a2, pkt + 16, 4);
+            char s1[32], s2[32];
+            inet_ntop(AF_INET, &a1, s1, sizeof(s1));
+            inet_ntop(AF_INET, &a2, s2, sizeof(s2));
+            UINT16 p1 = 0, p2 = 0;
+            if (pkt[9] == 6 || pkt[9] == 17) { memcpy(&p1, pkt + ihl0, 2); memcpy(&p2, pkt + ihl0 + 2, 2); }
+            printf("{\"dbg\":\"in\",\"out\":%d,\"proto\":%u,\"src\":\"%s:%u\",\"dst\":\"%s:%u\",\"if\":%lu}\n",
+                   (int)addr->Outbound, (unsigned)pkt[9], s1, (unsigned)ntohs(p1), s2, (unsigned)ntohs(p2), (unsigned long)addr->Network.IfIdx);
+            fflush(stdout);
+        }
+    }
+    if (!addr->Outbound && !addr->IPv6 && len >= 20 && (pkt[0] >> 4) == 4) {
+        UINT32 ihl = (UINT32)(pkt[0] & 0x0f) * 4;
+        UINT32 tot = ((UINT32)pkt[2] << 8) | pkt[3];
+        UINT8 proto = pkt[9];
+        if (ihl >= 20 && ihl + 8 <= len && tot >= ihl + 8 && tot <= len && (proto == 6 || proto == 17)) {
+            UINT32 src, dst;
+            memcpy(&src, pkt + 12, 4);
+            memcpy(&dst, pkt + 16, 4);
+            UINT16 sport, dport;
+            memcpy(&sport, pkt + ihl, 2);
+            memcpy(&dport, pkt + ihl + 2, 2);
+            EnterCriticalSection(&g_natLock);
+            NatEntry *e = nat_find_in(proto, dport, src, sport);
+            if (e) {
+                e->lastSeen = now_ms();
+                UINT32 cip = e->clientIp;
+                UINT16 cport = e->clientPort;
+                LeaveCriticalSection(&g_natLock);
+                memcpy(pkt + 16, &cip, 4);
+                memcpy(pkt + ihl + 2, &cport, 2);
+                fix_ip_checksum(pkt);
+                fix_l4_checksum(pkt);
+                BYTE *sb = fnAlloc(g_session, tot);
+                if (sb) {
+                    memcpy(sb, pkt, tot);
+                    fnSend(g_session, sb);
+                    g_statRx++;
+                }
+                return;
+            }
+            LeaveCriticalSection(&g_natLock);
+        }
+    }
+    UINT sent = 0;
+    fnWDSend(g_wdRecv, pkt, len, &sent, addr);
+}
+
+typedef struct {
+    WintunReceivePacket_t recv;
+    WintunReleaseReceivePacket_t rel;
+    HANDLE readEvent;
+} TunReaderCtx;
+
+static DWORD WINAPI tun_reader_main(LPVOID param) {
+    TunReaderCtx *ctx = (TunReaderCtx *)param;
+    while (!g_engineStop) {
+        UINT32 size = 0;
+        BYTE *pkt = ctx->recv(g_session, &size);
+        if (pkt) {
+            process_tun_packet(pkt, size);
+            ctx->rel(g_session, pkt);
+            continue;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_NO_MORE_ITEMS) {
+            WaitForSingleObject(ctx->readEvent, 250);
+        } else {
+            Sleep(5);
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI wd_reader_main(LPVOID param) {
+    (void)param;
+    BYTE *buf = (BYTE *)malloc(65536);
+    if (!buf) return 0;
+    while (!g_engineStop) {
+        WD_ADDRESS addr;
+        memset(&addr, 0, sizeof(addr));
+        UINT len = 0;
+        if (!fnWDRecv(g_wdRecv, buf, 65536, &len, &addr)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_NO_DATA || err == ERROR_INVALID_HANDLE) break;
+            Sleep(5);
+            continue;
+        }
+        process_wd_packet(buf, len, &addr);
+    }
+    free(buf);
+    return 0;
+}
+
+static DWORD WINAPI expire_thread_main(LPVOID param) {
+    (void)param;
+    while (!g_engineStop) {
+        Sleep(2000);
+        EnterCriticalSection(&g_natLock);
+        nat_expire(now_ms());
+        LeaveCriticalSection(&g_natLock);
+    }
+    return 0;
+}
+
+static void engine_apply_policy_line(char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    size_t n = strlen(line);
+    while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
+    if (!n) return;
+    if (strcmp(line, "clearpids") == 0) {
+        EnterCriticalSection(&g_natLock);
+        g_pidEgressN = 0;
+        LeaveCriticalSection(&g_natLock);
+        return;
+    }
+    if (strncmp(line, "default ", 8) == 0) {
+        char ip[64];
+        unsigned long ifx = 0;
+        if (sscanf(line + 8, "%63s %lu", ip, &ifx) == 2) {
+            UINT32 ipNet = 0;
+            if (inet_pton(AF_INET, ip, &ipNet) == 1) {
+                EnterCriticalSection(&g_natLock);
+                g_defIp = ipNet;
+                g_defIf = (UINT32)ifx;
+                g_haveDefault = 1;
+                LeaveCriticalSection(&g_natLock);
+            }
+        }
+        return;
+    }
+    if (strncmp(line, "pid ", 4) == 0) {
+        unsigned long pid = 0, ifx = 0;
+        char ip[64];
+        if (sscanf(line + 4, "%lu %63s %lu", &pid, ip, &ifx) == 3) {
+            UINT32 ipNet = 0;
+            if (inet_pton(AF_INET, ip, &ipNet) == 1) {
+                EnterCriticalSection(&g_natLock);
+                int found = 0;
+                for (int i = 0; i < g_pidEgressN; i++) {
+                    if (g_pidEgress[i].pid == (DWORD)pid) { g_pidEgress[i].ip = ipNet; g_pidEgress[i].ifIdx = (UINT32)ifx; found = 1; break; }
+                }
+                if (!found && g_pidEgressN < 512) {
+                    g_pidEgress[g_pidEgressN].pid = (DWORD)pid;
+                    g_pidEgress[g_pidEgressN].ip = ipNet;
+                    g_pidEgress[g_pidEgressN].ifIdx = (UINT32)ifx;
+                    g_pidEgressN++;
+                }
+                LeaveCriticalSection(&g_natLock);
+            }
+        }
+        return;
+    }
+}
+
+static void fix_driver_service(const char *driverDllPath8) {
+    /* WinDivert keeps its service pointing at the old .sys path if files were renamed.
+       Remove a stale service so WinDivertOpen re-installs from the current directory. */
+    WCHAR dllW[MAX_PATH * 2];
+    MultiByteToWideChar(CP_UTF8, 0, driverDllPath8, -1, dllW, MAX_PATH * 2 - 1);
+    dllW[MAX_PATH * 2 - 1] = 0;
+    WCHAR *slash = wcsrchr(dllW, L'\\');
+    if (!slash) return;
+    *slash = 0;
+    WCHAR expected[MAX_PATH * 2];
+    _snwprintf(expected, MAX_PATH * 2 - 1, L"\\??\\%s\\InfinityNet.sys", dllW);
+    expected[MAX_PATH * 2 - 1] = 0;
+    HKEY hk;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\WinDivert", 0, KEY_READ, &hk) != ERROR_SUCCESS) return;
+    WCHAR cur[MAX_PATH * 2];
+    memset(cur, 0, sizeof(cur));
+    DWORD cb = sizeof(cur) - sizeof(WCHAR), type = 0;
+    LONG rc = RegQueryValueExW(hk, L"ImagePath", NULL, &type, (LPBYTE)cur, &cb);
+    RegCloseKey(hk);
+    if (rc != ERROR_SUCCESS) return;
+    if (_wcsicmp(cur, expected) == 0) return;
+    WCHAR cmd[MAX_PATH * 4];
+    _snwprintf(cmd, MAX_PATH * 4 - 1, L"sc.exe stop WinDivert");
+    cmd[MAX_PATH * 4 - 1] = 0;
+    run_hidden(cmd);
+    _snwprintf(cmd, MAX_PATH * 4 - 1, L"sc.exe delete WinDivert");
+    cmd[MAX_PATH * 4 - 1] = 0;
+    run_hidden(cmd);
+    Sleep(500);
+}
+
+static BOOL add_tun_default_route(NET_LUID luid, UINT32 metric, const char *adapterName8) {
+    MIB_IPFORWARD_ROW2 row;
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.Prefix.si_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = 0;
+    row.DestinationPrefix.PrefixLength = 0;
+    row.NextHop.si_family = AF_INET;
+    row.NextHop.Ipv4.sin_family = AF_INET;
+    row.NextHop.Ipv4.sin_addr.s_addr = 0;
+    row.Metric = metric;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    row.Loopback = FALSE;
+    row.AutoconfigureAddress = FALSE;
+    row.Publish = FALSE;
+    row.Immortal = FALSE;
+    row.Age = 0;
+    DWORD rc = CreateIpForwardEntry2(&row);
+    if (rc != NO_ERROR && rc != ERROR_OBJECT_ALREADY_EXISTS) {
+        WCHAR cmd[640];
+        WCHAR name[256];
+        MultiByteToWideChar(CP_UTF8, 0, adapterName8 ? adapterName8 : "Infinity AutoLAN", -1, name, 255);
+        name[255] = 0;
+        _snwprintf(cmd, 639, L"netsh.exe interface ipv4 add route prefix=0.0.0.0/0 interface=\"%ls\" nexthop=0.0.0.0 metric=%lu store=active", name, (unsigned long)metric);
+        cmd[639] = 0;
+        if (run_hidden(cmd) == 0) rc = NO_ERROR;
+    }
+    return rc == NO_ERROR || rc == ERROR_OBJECT_ALREADY_EXISTS;
+}
+
+static void del_tun_default_route(NET_LUID luid) {
+    MIB_IPFORWARD_ROW2 row;
+    InitializeIpForwardEntry(&row);
+    row.InterfaceLuid = luid;
+    row.DestinationPrefix.Prefix.si_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_family = AF_INET;
+    row.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = 0;
+    row.DestinationPrefix.PrefixLength = 0;
+    row.NextHop.si_family = AF_INET;
+    row.NextHop.Ipv4.sin_family = AF_INET;
+    row.NextHop.Ipv4.sin_addr.s_addr = 0;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    DeleteIpForwardEntry2(&row);
+}
+
+static void wait_ipv4_preferred(NET_LUID luid, const char *ip) {
+    struct in_addr target;
+    if (inet_pton(AF_INET, ip, &target) != 1) return;
+    for (int i = 0; i < 40; i++) {
+        MIB_UNICASTIPADDRESS_ROW row;
+        InitializeUnicastIpAddressEntry(&row);
+        row.InterfaceLuid = luid;
+        row.Address.si_family = AF_INET;
+        row.Address.Ipv4.sin_family = AF_INET;
+        row.Address.Ipv4.sin_addr = target;
+        if (GetUnicastIpAddressEntry(&row) == NO_ERROR) {
+            if (row.DadState == IpDadStatePreferred) return;
+            if (row.DadState == IpDadStateDuplicate) return;
+        }
+        Sleep(100);
+    }
+}
+
+static int cmd_tun_engine(int argc, char **argv) {
+    /* tun-engine <adapterName> <wintunDll> <windivertDll> <ip> <prefix> */
+    if (argc < 7) { printf("{\"ok\":false,\"error\":\"args\"}\n"); return 1; }
+    WCHAR name[256];
+    MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, name, 255);
+    const char *ip = argv[5];
+    int prefix = atoi(argv[6]);
+    UINT32 ipNet = 0;
+    if (inet_pton(AF_INET, ip, &ipNet) != 1) { printf("{\"ok\":false,\"error\":\"bad-ip\"}\n"); return 1; }
+    g_tunIpNet = ipNet;
+
+    HMODULE w = load_wintun(argv[3]);
+    if (!w) { printf("{\"ok\":false,\"error\":\"wintun-missing\"}\n"); return 1; }
+    WintunCreateAdapter_t create = (WintunCreateAdapter_t)(void *)GetProcAddress(w, "WintunCreateAdapter");
+    WintunOpenAdapter_t open = (WintunOpenAdapter_t)(void *)GetProcAddress(w, "WintunOpenAdapter");
+    WintunCloseAdapter_t close = (WintunCloseAdapter_t)(void *)GetProcAddress(w, "WintunCloseAdapter");
+    WintunGetAdapterLUID_t getLuid = (WintunGetAdapterLUID_t)(void *)GetProcAddress(w, "WintunGetAdapterLUID");
+    WintunStartSession_t startSession = (WintunStartSession_t)(void *)GetProcAddress(w, "WintunStartSession");
+    WintunEndSession_t endSession = (WintunEndSession_t)(void *)GetProcAddress(w, "WintunEndSession");
+    WintunGetReadWaitEvent_t getEv = (WintunGetReadWaitEvent_t)(void *)GetProcAddress(w, "WintunGetReadWaitEvent");
+    WintunReceivePacket_t recvPkt = (WintunReceivePacket_t)(void *)GetProcAddress(w, "WintunReceivePacket");
+    WintunReleaseReceivePacket_t relPkt = (WintunReleaseReceivePacket_t)(void *)GetProcAddress(w, "WintunReleaseReceivePacket");
+    fnAlloc = (WintunAllocateSendPacket_t)(void *)GetProcAddress(w, "WintunAllocateSendPacket");
+    fnSend = (WintunSendPacket_t)(void *)GetProcAddress(w, "WintunSendPacket");
+    if (!create || !open || !close || !getLuid || !startSession || !endSession || !getEv || !recvPkt || !relPkt || !fnAlloc || !fnSend) {
+        printf("{\"ok\":false,\"error\":\"wintun-api\"}\n");
+        return 1;
+    }
+
+    WINTUN_ADAPTER_HANDLE adapter = open(name);
+    if (!adapter) adapter = create(name, L"Infinity AutoLAN", NULL);
+    if (!adapter) { printf("{\"ok\":false,\"error\":\"adapter\",\"gle\":%lu}\n", (unsigned long)GetLastError()); return 1; }
+    NET_LUID luid;
+    memset(&luid, 0, sizeof(luid));
+    getLuid(adapter, &luid);
+    add_adapter_ip(luid, ip, prefix);
+    wait_ipv4_preferred(luid, ip);
+    {
+        const char *dbg = getenv("AUTOLAN_TUN_DEBUG");
+        g_tunDebug = dbg && dbg[0] == '1';
+    }
+    BOOL routeOk = add_tun_default_route(luid, 9999, argv[2]);
+
+    /* find ifIndex by name */
+    {
+        ULONG sz = 32 * 1024;
+        IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(sz);
+        if (aa) {
+            if (GetAdaptersAddresses(AF_UNSPEC, 0, NULL, aa, &sz) == NO_ERROR) {
+                for (IP_ADAPTER_ADDRESSES *p = aa; p; p = p->Next) {
+                    if (_wcsicmp(p->FriendlyName, name) == 0) { g_tunIf = p->IfIndex; break; }
+                }
+            }
+            free(aa);
+        }
+    }
+
+    g_session = startSession(adapter, 0x400000);
+    if (!g_session) {
+        printf("{\"ok\":false,\"error\":\"session\",\"gle\":%lu}\n", (unsigned long)GetLastError());
+        close(adapter);
+        return 1;
+    }
+
+    HMODULE wd = LoadLibraryW(L"InfinityAutoLANDriver.dll");
+    if (!wd) {
+        WCHAR p8[1024];
+        MultiByteToWideChar(CP_UTF8, 0, argv[4], -1, p8, 1023);
+        wd = LoadLibraryW(p8);
+    }
+    if (!wd) { printf("{\"ok\":false,\"error\":\"windivert-missing\"}\n"); endSession(g_session); close(adapter); return 1; }
+    fix_driver_service(argv[4]);
+    WinDivertOpen_t wdOpen = (WinDivertOpen_t)(void *)GetProcAddress(wd, "WinDivertOpen");
+    fnWDRecv = (WinDivertRecv_t)(void *)GetProcAddress(wd, "WinDivertRecv");
+    fnWDSend = (WinDivertSend_t)(void *)GetProcAddress(wd, "WinDivertSend");
+    fnWDShutdown = (WinDivertShutdown_t)(void *)GetProcAddress(wd, "WinDivertShutdown");
+    fnWDClose = (WinDivertClose_t)(void *)GetProcAddress(wd, "WinDivertClose");
+    if (!wdOpen || !fnWDRecv || !fnWDSend || !fnWDShutdown || !fnWDClose) {
+        printf("{\"ok\":false,\"error\":\"windivert-api\"}\n");
+        endSession(g_session); close(adapter);
+        return 1;
+    }
+
+    char filter[512];
+    _snprintf(filter, sizeof(filter) - 1,
+        "inbound and ip and ((tcp and tcp.DstPort >= %d and tcp.DstPort <= %d) or (udp and udp.DstPort >= %d and udp.DstPort <= %d))",
+        NAT_PORT_MIN, NAT_PORT_MAX, NAT_PORT_MIN, NAT_PORT_MAX);
+    filter[sizeof(filter) - 1] = 0;
+    g_wdRecv = wdOpen(filter, 0, 0, 0);
+    if (g_wdRecv == INVALID_HANDLE_VALUE) {
+        printf("{\"ok\":false,\"error\":\"windivert-open\",\"gle\":%lu}\n", (unsigned long)GetLastError());
+        endSession(g_session); close(adapter);
+        return 1;
+    }
+    g_wdSend = wdOpen("false", 0, 0, 8 /* WINDIVERT_FLAG_SEND_ONLY */);
+    if (g_wdSend == INVALID_HANDLE_VALUE) g_wdSend = g_wdRecv;
+
+    InitializeCriticalSection(&g_natLock);
+
+    printf("{\"ok\":true,\"name\":\"%s\",\"ifIndex\":%lu,\"ip\":\"%s\",\"route\":%s}\n", argv[2], (unsigned long)g_tunIf, ip, routeOk ? "true" : "false");
+    fflush(stdout);
+
+    TunReaderCtx ctx;
+    ctx.recv = recvPkt;
+    ctx.rel = relPkt;
+    ctx.readEvent = getEv(g_session);
+    HANDLE th1 = CreateThread(NULL, 0, tun_reader_main, &ctx, 0, NULL);
+    HANDLE th2 = CreateThread(NULL, 0, wd_reader_main, NULL, 0, NULL);
+    HANDLE th3 = CreateThread(NULL, 0, expire_thread_main, NULL, 0, NULL);
+
+    /* control loop on stdin + stats */
+    char line[1024];
+    DWORD lastStats = GetTickCount();
+    for (;;) {
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD avail = 0;
+        if (hIn && hIn != INVALID_HANDLE_VALUE) {
+            if (PeekNamedPipe(hIn, NULL, 0, NULL, &avail, NULL)) {
+                if (avail > 0) {
+                    DWORD got = 0;
+                    if (ReadFile(hIn, line, sizeof(line) - 1, &got, NULL) && got > 0) {
+                        line[got] = 0;
+                        char *p = line;
+                        while (p && *p) {
+                            char *nl = strchr(p, '\n');
+                            if (nl) *nl = 0;
+                            if (strcmp(p, "quit") == 0) { g_engineStop = 1; break; }
+                            engine_apply_policy_line(p);
+                            if (!nl) break;
+                            p = nl + 1;
+                        }
+                    } else {
+                        g_engineStop = 1;
+                    }
+                }
+            } else {
+                /* stdin not a pipe: fall back to blocking read */
+                if (fgets(line, sizeof(line), stdin) == NULL) g_engineStop = 1;
+                else engine_apply_policy_line(line);
+            }
+        }
+        if (g_engineStop) break;
+        DWORD nowTick = GetTickCount();
+        if (nowTick - lastStats >= 5000) {
+            lastStats = nowTick;
+            printf("{\"stats\":{\"tx\":%ld,\"rx\":%ld,\"drop\":%ld,\"flows\":%ld,\"noegress\":%ld}}\n", g_statTx, g_statRx, g_statDrop, g_statFlows, g_statNoEgress);
+            fflush(stdout);
+        }
+        Sleep(30);
+    }
+
+    g_engineStop = 1;
+    fnWDShutdown(g_wdRecv, 1);
+    if (g_wdSend != g_wdRecv) fnWDShutdown(g_wdSend, 1);
+    WaitForSingleObject(th1, 1500);
+    WaitForSingleObject(th2, 1500);
+    WaitForSingleObject(th3, 1500);
+    if (g_wdSend != g_wdRecv) fnWDClose(g_wdSend);
+    fnWDClose(g_wdRecv);
+    endSession(g_session);
+    del_tun_default_route(luid);
+    close(adapter);
+    printf("{\"stopped\":true}\n");
+    fflush(stdout);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* main                                                                */
 /* ------------------------------------------------------------------ */
 int main(int argc, char **argv) {
@@ -1034,6 +1818,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "dpapi-protect") == 0 && argc >= 3) return cmd_dpapi_protect(argv[2]);
     if (strcmp(cmd, "dpapi-unprotect") == 0 && argc >= 3) return cmd_dpapi_unprotect(argv[2]);
     if (strcmp(cmd, "adapter-host") == 0) return cmd_adapter_host(argc, argv);
+    if (strcmp(cmd, "tun-engine") == 0) return cmd_tun_engine(argc, argv);
     if (strcmp(cmd, "adapter-remove") == 0) return cmd_adapter_remove(argc, argv);
     if (strcmp(cmd, "adapter-check") == 0) return cmd_adapter_check(argc, argv);
     if (strcmp(cmd, "driver-install") == 0) return cmd_driver_install(argc, argv);

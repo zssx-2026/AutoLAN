@@ -188,6 +188,18 @@ function smartBest() {
   }
   return best || c.find((a) => a.guid === S.sw.preferredGuid) || orderedCands()[0] || c[0] || null;
 }
+function tunAdapter() {
+  const name = S.settings && S.settings.tun && S.settings.tun.adapterName;
+  if (!name) return null;
+  const a = S.adapters.find((x) => x.name === name && x.connected && x.ipv4 && x.ipv4.length);
+  return a || null;
+}
+function bindTargets() {
+  const list = sortedCands().map((a) => ({ guid: a.guid, name: a.name, ip: (a.ipv4 && a.ipv4[0] && a.ipv4[0].a) || '' }));
+  const ta = tunAdapter();
+  if (ta) list.push({ guid: ta.guid, name: ta.name + '（TUN 智能出口）', ip: (ta.ipv4 && ta.ipv4[0] && ta.ipv4[0].a) || '' });
+  return list;
+}
 function rttClass(p) {
   if (!p || !p.ok) return 'bad';
   if (p.rtt <= 60) return 'ok';
@@ -606,7 +618,7 @@ function pageAdapters() {
 /* ---------------------------- Processes ---------------------------- */
 function pageProcesses() {
   const opts = [`<option value="auto">自动（最快链路）</option>`]
-    .concat(sortedCands().map((a) => `<option value="${esc(a.guid)}">${esc(a.name)}${a.ipv4 && a.ipv4[0] ? ' · ' + esc(a.ipv4[0].a) : ''}</option>`)).join('');
+    .concat(bindTargets().map((a) => `<option value="${esc(a.guid)}">${esc(a.name)}${a.ip ? ' · ' + esc(a.ip) : ''}</option>`)).join('');
   const boundCount = S.procs.filter((p) => p.binding).length;
   return `${pageHead('进程绑定', '把指定程序的全部连接（含子进程）绑定到所选适配器，其余程序互不影响', '')}
     <div class="card" style="margin-bottom:14px;display:flex;align-items:center;gap:14px">
@@ -651,7 +663,7 @@ function renderProcList() {
     box.innerHTML = `<div class="empty">${q ? '没有匹配的进程' : '暂无活跃的网络进程'}</div>`;
     return;
   }
-  const adapterOpts = (sel) => [`<option value="auto">自动（最快）</option>`].concat(sortedCands().map((a) => `<option value="${esc(a.guid)}" ${sel === a.guid ? 'selected' : ''}>${esc(a.name)}</option>`)).join('');
+  const adapterOpts = (sel) => [`<option value="auto">自动（最快）</option>`].concat(bindTargets().map((a) => `<option value="${esc(a.guid)}" ${sel === a.guid ? 'selected' : ''}>${esc(a.name)}</option>`)).join('');
   box.innerHTML = list.slice(0, 120).map((p) => {
     const b = p.binding;
     return `<div class="proc-row" data-pid="${p.pid}">
@@ -686,7 +698,7 @@ function renderProcList() {
 function pageRules() {
   const rules = S.settings.rules || [];
   const opts = (sel) => [`<option value="auto" ${!sel || sel === 'auto' ? 'selected' : ''}>自动（最快链路）</option>`]
-    .concat(sortedCands().map((a) => `<option value="${esc(a.guid)}" ${sel === a.guid ? 'selected' : ''}>${esc(a.name)}</option>`)).join('');
+    .concat(bindTargets().map((a) => `<option value="${esc(a.guid)}" ${sel === a.guid ? 'selected' : ''}>${esc(a.name)}</option>`)).join('');
   const rows = rules.map((r, idx) => `<div class="rule-row" data-rule-idx="${idx}">
       <input type="text" data-rule="pattern" value="${esc(r.pattern)}" placeholder="如 chrome.exe 或 C:\\Program Files\\App\\*.exe" />
       <select data-rule="adapterGuid">${opts(r.adapterGuid)}</select>
@@ -897,7 +909,7 @@ function pageSettings() {
       </div>
 
       <div class="card">
-        <div class="card-title">${icon('tunnel', 14)} Infinity AutoLAN TUN 适配器 <span class="right">${tun.running ? '<span class="badge ok">运行中</span>' : '<span class="badge">未启动</span>'}</span></div>
+        <div class="card-title">${icon('tunnel', 14)} Infinity AutoLAN TUN 适配器 <span class="right">${tun.running ? '<span class="badge ok">转发引擎运行中</span>' : '<span class="badge">未启动</span>'}</span></div>
         <div class="form-row"><div class="fl"><span class="ft">启用 TUN 虚拟适配器</span><span class="fd">创建名为 “${esc(s.tun.adapterName)}” 的 Wintun 虚拟网卡并保持在线</span></div><div class="fr"><span class="switch ${s.tun.enabled ? 'on' : ''}" data-toggle="tun.enabled" data-tun-start="1"></span></div></div>
         <div class="form-row"><div class="fl"><span class="ft">适配器名称</span><span class="fd">显示在 Windows 网络连接中的名称</span></div><div class="fr"><input type="text" value="${esc(s.tun.adapterName)}" data-set="tun.adapterName" /></div></div>
         <div class="form-row"><div class="fl"><span class="ft">IPv4 地址 / 前缀</span><span class="fd">TUN 适配器自身的网络地址</span></div><div class="fr"><input type="text" value="${esc(s.tun.ip)}" data-set="tun.ip" style="width:120px" /><input type="number" min="8" max="30" value="${s.tun.prefix}" data-set="tun.prefix" data-type="int" style="width:70px" /></div></div>
@@ -906,13 +918,15 @@ function pageSettings() {
           ${tun.running ? `<button class="btn sm danger" id="btn-tun-stop">${icon('power', 13)} 停止 TUN 适配器</button>` : `<button class="btn sm primary" id="btn-tun-start" ${tun.hasWintun ? '' : 'disabled'}>${icon('play', 13)} 启动 TUN 适配器</button>`}
           <button class="btn sm" id="btn-tun-remove">${icon('trash', 13)} 移除适配器</button>
         </div>
-        <div class="alert ${tun.hasWintun ? 'ok' : 'warn'}" style="margin-top:10px">${tun.hasWintun ? 'Wintun 驱动文件就绪（wintun.dll）。' : '未找到 wintun.dll，请安装“Infinity AutoLAN 网络适配器”组件。'}</div>
+        ${tun.running && tun.stats ? `<div class="row wrap" style="gap:6px;margin-top:10px"><span class="badge info">NAT 流量 ${tun.stats.tx} 包</span><span class="badge info">回程 ${tun.stats.rx} 包</span><span class="badge">丢包 ${tun.stats.drop}</span><span class="badge accent">活动流 ${tun.stats.flows}</span>${tun.stats.noegress ? `<span class="badge warn">无出口 ${tun.stats.noegress}</span>` : ''}</div>` : ''}
+        ${tun.error ? `<div class="alert error" style="margin-top:10px">${esc(tun.error)}</div>` : ''}
+        <div class="alert ${tun.hasWintun && tun.hasWindivert ? 'ok' : 'warn'}" style="margin-top:10px">${tun.hasWintun && tun.hasWindivert ? '适配器与驱动文件就绪。把程序（规则或进程绑定）指向 “' + esc(s.tun.adapterName) + '” 即走 TUN 智能出口：按规则/最快链路自动选择物理网络或 VPN 并做 NAT 转发。' : (!tun.hasWintun ? '未找到 InfinityAutoLANAdapter.dll，请安装“Infinity AutoLAN 网络适配器”组件。' : '未找到 InfinityAutoLANDriver.dll，请安装“Infinity AutoLAN 网络驱动”组件。')}</div>
       </div>
 
       <div class="card">
         <div class="card-title">${icon('shield', 14)} Infinity AutoLAN 网络驱动 <span class="right">WinDivert</span></div>
         <div class="muted" style="font-size:12.5px;line-height:1.6;margin-bottom:10px">网络驱动用于在 TUN 透明模式下把虚拟网卡的流量按规则转发到不同的物理链路，并获得系统级的数据包统计。安装/卸载需要管理员权限。</div>
-        <div class="alert ${tun.hasWindivert ? 'ok' : 'warn'}">${tun.hasWindivert ? 'WinDivert 驱动文件就绪（WinDivert.dll + WinDivert64.sys）。' : '未找到 WinDivert 驱动文件，请在安装包中勾选“Infinity AutoLAN 网络驱动”。'}</div>
+        <div class="alert ${tun.hasWindivert ? 'ok' : 'warn'}">${tun.hasWindivert ? 'Infinity AutoLAN 驱动文件就绪（InfinityAutoLANDriver.dll + InfinityNet.sys）。' : '未找到 Infinity AutoLAN 驱动文件，请在安装包中勾选“Infinity AutoLAN 网络驱动”。'}</div>
         <div class="row wrap" style="margin-top:10px">
           <button class="btn sm primary" id="btn-driver-install">${icon('download', 13)} 安装网络驱动</button>
           <button class="btn sm danger" id="btn-driver-uninstall">${icon('trash', 13)} 卸载网络驱动</button>

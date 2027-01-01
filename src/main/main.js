@@ -211,6 +211,7 @@ function updateSettings(patch) {
   const next = store.set(patch);
   if (patch.log) logger.configure({ ...next.log });
   if (patch.general && ('startWithWindows' in patch.general)) applyAutostart();
+  if (patch.rules || patch.tun || patch.auto) pushTunPolicy();
   if (patch.switcher || patch.auto) refreshTray();
   send('settings', next);
   return next;
@@ -351,32 +352,84 @@ function registerIpc() {
   ipcMain.handle('app:openPath', async (_e, p) => { if (p) await shell.openPath(p); return { ok: true }; });
 }
 
+/* ---------------- TUN policy ---------------- */
+let tunPolicyTimer = null;
+function pushTunPolicy() {
+  if (!tun.state.running) return;
+  if (tunPolicyTimer) return;
+  tunPolicyTimer = setTimeout(() => {
+    tunPolicyTimer = null;
+    if (!tun.state.running) return;
+    const s = store.get();
+    const lines = [];
+    const cands = adapters.candidates(s);
+    let def = null;
+    const best = probes.getBestSmart(cands);
+    if (best) def = best.adapter;
+    if (!def && switcher.preferredGuid) {
+      const p = adapters.get(switcher.preferredGuid);
+      if (p && cands.some((a) => a.guid === p.guid)) def = p;
+    }
+    if (!def) def = cands[0] || null;
+    if (def) {
+      const ip = adapters.primaryIpv4(def);
+      if (ip) lines.push(`default ${ip} ${def.ifIndex}`);
+    }
+    lines.push('clearpids');
+    const tunName = s.tun.adapterName;
+    const rules = (s.rules || []).filter((r) => r.enabled !== false);
+    for (const b of bindings.applied.values()) {
+      if (!b || !b.pid) continue;
+      const a = adapters.get(b.adapterGuid);
+      if (!a || a.name !== tunName) continue;
+      let target = null;
+      for (const rule of rules) {
+        if (rule.pattern && matchPattern({ name: b.name || '', path: b.path || '' }, rule.pattern)) {
+          if (rule.adapterGuid && rule.adapterGuid !== 'auto' && rule.adapterGuid !== b.adapterGuid) {
+            const t = adapters.get(rule.adapterGuid);
+            if (t && t.connected) target = t;
+          }
+          break;
+        }
+      }
+      if (target) {
+        const ip = adapters.primaryIpv4(target);
+        if (ip) lines.push(`pid ${b.pid} ${ip} ${target.ifIndex}`);
+      }
+    }
+    tun.pushPolicy(lines);
+  }, 400);
+}
+
 /* ---------------- events ---------------- */
 function wireEvents() {
   adapters.on('changed', (list) => {
     send('adapters', list);
     refreshTray();
     if (!switcher.preferredGuid) refreshTray();
+    pushTunPolicy();
   });
   probes.on('update', (summary) => {
     send('probes', summary);
     switcher.onProbes();
+    pushTunPolicy();
   });
   switcher.on('changed', (ev) => {
     send('state', switcher.snapshot());
     send('settings', store.get());
     refreshTray();
+    pushTunPolicy();
     if (ev && ev.guid && ev.reason && ev.reason !== 'manual') {
       const a = adapters.get(ev.guid);
       if (a) send('toast', { type: 'success', title: ev.reason === 'auto' ? '自动切换完成' : '网络优先级已更新', text: `优先网络 → ${a.name}` });
     }
   });
-  bindings.on('changed', () => send('processes', bindings.networkProcesses()));
+  bindings.on('changed', () => { send('processes', bindings.networkProcesses()); pushTunPolicy(); });
   logger.on('logs', (batch) => send('logs', batch));
   logger.on('clear', () => send('logs:clear'));
   store.on('changed', () => { /* settings broadcast handled by updateSettings */ });
   infinity.on('state', (st) => send('infinity', st));
-  tun.on('state', (st) => send('tun', st));
+  tun.on('state', (st) => { send('tun', st); if (st && st.running) pushTunPolicy(); });
 }
 
 /* ---------------- startup ---------------- */

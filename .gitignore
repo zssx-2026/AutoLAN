@@ -7,3 +7,4 @@ logs/
 *.log
 dist2/
 up*.json
+scripts/tun_engine.c
